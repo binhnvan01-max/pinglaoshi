@@ -1392,42 +1392,188 @@ try{SUP.ses=JSON.parse(localStorage.getItem(SBS))}catch(e){}
 try{const _c=JSON.parse(localStorage.getItem("pl_sbp"));if(SUP.ses&&_c)SUP.prof=_c}catch(e){}
 const CMX={mode:"in",tab:"xp",lb:null,hl:null,err:"",busy:0};
 SUP.keep=()=>{try{SUP.ses?localStorage.setItem(SBS,JSON.stringify(SUP.ses)):localStorage.removeItem(SBS)}catch(e){}};
+/*PATCH-V22 ĐỘNG CƠ ĐỒNG BỘ: lỗi có phân loại, hàng đợi không mất dữ liệu, xác nhận từ máy chủ*/
+class SbErr extends Error{constructor(m,o){super(m);Object.assign(this,o||{})}}
+const SYK={NETWORK:"NETWORK_ERROR",AUTH:"AUTH_ERROR",PERM:"PERMISSION_ERROR",VALID:"VALIDATION_ERROR",RPC:"RPC_ERROR",SCHEMA:"SCHEMA_ERROR",DUP:"DUPLICATE",RATE:"RATE_LIMIT"};
+const SSEV={SUCCESS:0,PENDING:1,DUPLICATE:1,RATE_LIMIT:2,NETWORK_ERROR:3,AUTH_ERROR:4,PERMISSION_ERROR:5,RPC_ERROR:6,VALIDATION_ERROR:7,SCHEMA_ERROR:8,OWNER_MISMATCH:9};
+/* phân loại lỗi theo HTTP status, mã PostgREST/PostgreSQL và thông điệp máy chủ */
+function sbClass(status,j,msg){
+ msg=String(msg||"");const code=String(j&&(j.code||j.error_code)||"");
+ if(!status)return SYK.NETWORK;
+ if(msg==="too_fast"||status===429||/rate limit|too many requests/i.test(msg))return SYK.RATE;
+ if(/profile_unavailable/i.test(msg))return SYK.SCHEMA;
+ if(status===401||msg==="not_logged_in"||/jwt|token is expired|invalid claim|bad_jwt/i.test(msg)||/^PGRST30\d$/.test(code))return SYK.AUTH;
+ if(status===403||msg==="not_approved"||msg==="not_teacher"||code==="42501"||/permission denied|row-level security|not allowed/i.test(msg))return SYK.PERM;
+ if(status===404||/^(PGRST202|PGRST205|42883|42P01|42703|42P02)$/.test(code)||/Could not find the function|does not exist|schema cache|could not find the .* column/i.test(msg))return SYK.SCHEMA;
+ if(code==="23505"||status===409)return SYK.DUP;
+ if(status>=500||/^(XX|53|57|08)/.test(code))return SYK.RPC;
+ if(status===400||status===422)return(/^(bad_|too_big|invalid|not_confirmed)/.test(msg)||/^(22|23)/.test(code)||/^PGRST1/.test(code))?SYK.VALID:SYK.RPC;
+ return SYK.RPC}
+/* chờ trước khi thử lại (mili giây): lỗi tạm thời thử nhanh, lỗi cấu trúc/dữ liệu thử thưa */
+function backoff(kind,tries){
+ const base={NETWORK_ERROR:10e3,RATE_LIMIT:10e3,RPC_ERROR:20e3,AUTH_ERROR:30e3,PERMISSION_ERROR:300e3,SCHEMA_ERROR:900e3,VALIDATION_ERROR:900e3}[kind]||60e3;
+ const cap=(kind==="NETWORK_ERROR"||kind==="RATE_LIMIT"||kind==="RPC_ERROR")?600e3:3600e3;
+ return Math.min(cap,base*Math.pow(2,Math.min(tries||0,6)))*(0.8+Math.random()*0.4)}
+/* nhật ký chẩn đoán: không ghi mật khẩu, access token, refresh token, khóa API */
+const SLG="pl_synclog";
+const redact=t=>String(t==null?"":t).replace(/eyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]*/g,"[jwt]").replace(/sb_(publishable|secret)_[\w-]+/g,"[key]").replace(/(password|passwd|refresh_token|access_token|apikey|authorization)["':= ]+[^"',} ]+/gi,"$1=[x]").slice(0,240);
+SUP.log=e=>{try{const a=JSON.parse(localStorage.getItem(SLG)||"[]");a.push(Object.assign({t:Date.now()},e,{msg:redact(e.msg)}));localStorage.setItem(SLG,JSON.stringify(a.slice(-150)))}catch(_){}};
+SUP.logs=()=>{try{return JSON.parse(localStorage.getItem(SLG)||"[]")}catch(e){return[]}};
+/* UUID tài khoản lấy từ chính phiên đăng nhập (không dùng tên hiển thị) */
+SUP.uid=()=>{try{if(SUP.ses&&SUP.ses.uid&&/^[0-9a-f-]{36}$/i.test(SUP.ses.uid))return SUP.ses.uid.toLowerCase();
+ const t=SUP.ses&&SUP.ses.at;if(!t)return null;const p=JSON.parse(atob(t.split(".")[1].replace(/-/g,"+").replace(/_/g,"/")));return/^[0-9a-f-]{36}$/i.test(p.sub)?p.sub.toLowerCase():null}catch(e){return null}};
+const NV=(r,k)=>{const s=r&&r._st;if(k==="medals"&&r&&r._nomedal)return"—";return(s==="nodata"||s==="ambiguous"||s==="error")?"—":r[k]};
+const LVT=r=>{const s=r&&r._st;return(s==="nodata"||s==="ambiguous"||s==="error"||r.panda_lvl==null||isNaN(r.panda_lvl))?"Cấp —":"Cấp "+r.panda_lvl};
 SUP.fetch=async(path,body,tok)=>{const h={apikey:SBK,"Content-Type":"application/json"};if(tok)h.Authorization="Bearer "+tok;
- let r;try{r=await fetch(SBU+path,{method:"POST",headers:h,body:JSON.stringify(body||{})})}catch(e){throw new Error("net")}
- let j=null;try{j=await r.json()}catch(e){}
- if(!r.ok)throw new Error((j&&(j.message||j.msg||j.error_description||j.error))||("http"+r.status));return j};
-SUP.set=j=>{SUP.ses={at:j.access_token,rt:j.refresh_token,exp:Math.floor(Date.now()/1e3)+(j.expires_in||3600)};SUP.keep()};
-SUP.token=async()=>{const s=SUP.ses;if(!s)throw new Error("auth");if(s.exp-Date.now()/1e3<60){try{SUP.set(await SUP.fetch("/auth/v1/token?grant_type=refresh_token",{refresh_token:s.rt}))}catch(e){if(e.message!="net"){SUP.ses=null;SUP.prof=undefined;SUP.keep()}throw e}}return SUP.ses.at};
-SUP.rpc=async(n,a)=>SUP.fetch("/rest/v1/rpc/"+n,a||{},await SUP.token());
+ let r;try{r=await fetch(SBU+path,{method:"POST",headers:h,body:JSON.stringify(body||{})})}catch(e){throw new SbErr("net",{kind:SYK.NETWORK,status:0})}
+ let j=null;try{const t=await r.text();j=t?JSON.parse(t):null}catch(e){}
+ if(!r.ok){const msg=(j&&(j.message||j.msg||j.error_description||j.error))||("http"+r.status);
+  throw new SbErr(String(msg),{status:r.status,code:String(j&&(j.code||j.error_code)||""),hint:String(j&&j.hint||"").slice(0,120),kind:sbClass(r.status,j,msg)})}
+ return j};
+SUP.set=j=>{SUP.ses={at:j.access_token,rt:j.refresh_token,exp:j.expires_at||(Math.floor(Date.now()/1e3)+(j.expires_in||3600)),uid:(j.user&&j.user.id)||(SUP.ses&&SUP.ses.uid)||undefined};SUP.keep()};
+/* làm mới token: một lần duy nhất tại một thời điểm; chỉ đăng xuất khi chắc chắn token đã hỏng (không đăng xuất vì lỗi mạng/máy chủ tạm thời) */
+let _rf=null;
+SUP.token=async(force)=>{const s=SUP.ses;if(!s)throw new SbErr("auth",{kind:SYK.AUTH});
+ if(!force&&s.exp-Date.now()/1e3>=120)return s.at;
+ try{const st=JSON.parse(localStorage.getItem(SBS));if(st&&st.rt&&st.rt!==s.rt){SUP.ses=st;if(!force||st.at!==s.at)if(st.exp-Date.now()/1e3>=120)return st.at}}catch(e){}
+ if(!_rf){_rf=(async()=>{try{SUP.set(await SUP.fetch("/auth/v1/token?grant_type=refresh_token",{refresh_token:SUP.ses.rt}))}
+  catch(e){const dead=(e.status===400||e.status===401||e.status===403)&&/refresh|invalid_grant|not found|already used|expired|revoked/i.test(e.message+" "+(e.code||""));
+   if(dead){SUP.ses=null;SUP.prof=undefined;SUP.keep();SUP.log({rpc:"auth",kind:SYK.AUTH,status:e.status,msg:e.message,data:"refresh"})}
+   throw e}finally{_rf=null}})()}
+ await _rf;if(!SUP.ses)throw new SbErr("auth",{kind:SYK.AUTH});return SUP.ses.at};
+const TRY={},DK={submit_result:"results",record_results:"results",sync_me:"snapshot",get_my_data:"restore",get_players:"leaderboard",get_leaderboard:"leaderboard"};
+SUP.rpc=async(n,a)=>{
+ try{
+  let tok=await SUP.token(),r;
+  try{r=await SUP.fetch("/rest/v1/rpc/"+n,a||{},tok)}
+  catch(e){if(e.kind===SYK.AUTH&&SUP.ses){tok=await SUP.token(true);r=await SUP.fetch("/rest/v1/rpc/"+n,a||{},tok)}else throw e}
+  TRY[n]=0;return r}
+ catch(e){
+  if(!e.kind)e.kind=e.message==="net"?SYK.NETWORK:(e.message==="auth"?SYK.AUTH:SYK.RPC);
+  TRY[n]=(TRY[n]||0)+1;
+  SUP.log({rpc:n,kind:e.kind,status:e.status||0,code:e.code||"",msg:e.message,tries:TRY[n],data:DK[n]||n});
+  if(n!=="report_sync_issue"&&n!=="get_sync_issues"&&e.kind!==SYK.NETWORK)SUP.report({rpc:n,kind:e.kind,status:e.status||0,code:e.code||"",msg:e.message,tries:TRY[n],data:DK[n]||n});
+  throw e}};
+/* báo lỗi lên máy chủ cho giáo viên (mỗi loại lỗi tối đa một lần/15 phút; không gửi token) */
+const REPT={};
+SUP.report=info=>{try{if(SUP.repMissing||!SUP.ses||!SUP.uid())return;
+ const sig=[info.rpc,info.kind,info.code,info.status].join("|"),now=Date.now();if(REPT[sig]&&now-REPT[sig]<9e5)return;REPT[sig]=now;
+ const st=SUP.state();
+ SUP.rpc("report_sync_issue",{p_info:Object.assign({ver:typeof PL_VER!=="undefined"?PL_VER:"",state:st.k,pending:st.pend,sent:st.sent,failed:st.failed,ua:(navigator.userAgent||"").slice(0,90)},info,{msg:redact(info.msg)})}).catch(e=>{if(e.kind===SYK.SCHEMA)SUP.repMissing=1})}catch(e){}};
+SUP.logout=()=>{SUP.ses=null;SUP.prof=undefined;try{localStorage.removeItem("pl_sbp")}catch(e){};SUP.keep();CMX.lb=CMX.hl=null};
+/* ===== hàng đợi kết quả v2: mỗi mục thuộc một UUID; chỉ xóa khi máy chủ đã xác nhận ===== */
+const Q2="pl_sbq2",SENT2="pl_sbsent2";
+const q2ld=()=>{try{return JSON.parse(localStorage.getItem(Q2))||[]}catch(e){return[]}};
+const q2sv=q=>{try{localStorage.setItem(Q2,JSON.stringify(q))}catch(e){SUP.log({rpc:"queue",kind:SYK.SCHEMA,msg:"localStorage đầy, không lưu được hàng đợi"})}};
+const sentLd=()=>{try{return JSON.parse(localStorage.getItem(SENT2))||{}}catch(e){return{}}};
+const sentSv=o=>{try{localStorage.setItem(SENT2,JSON.stringify(o))}catch(e){}};
+const sinkDone=x=>{const newOK=x.r===1,legOK=x.l===1,legPend=x.l===0,newPend=x.r===0&&!SUP.rrMissing;return(newOK||legOK)&&!legPend&&!newPend};
+function ownerOK(uid){if(!uid)return false;if(!S.owner){S.owner=uid;save();return true}return S.owner===uid}
+function adoptQ(uid){const q=q2ld();let ch=0;q.forEach(x=>{if(!x.uid&&!x.done&&(!S.owner||S.owner===uid)){x.uid=uid;ch++}});if(ch)q2sv(q)}
+/* ghi các thay đổi trạng thái vào hàng đợi mới nhất (không ghi đè mục vừa được thêm trong lúc đang gửi) */
+function persistQ(items){const cur=q2ld(),m=new Map(items.map(x=>[x.id+"|"+x.uid,x]));
+ cur.forEach(c=>{const u=m.get(c.id+"|"+c.uid);if(u&&c.p===u.p){c.r=u.r;c.l=u.l;c.tries=u.tries;c.nr=u.nr;c.nl=u.nl;c.e=u.e;c.ek=u.ek;if(u.done)c.done=1}});
+ q2sv(cur.filter(x=>!x.done))}
+SUP.enq=(k,lv,ls,pct,opt)=>{const uid=SUP.uid(),id=k+":"+lv+":"+ls,p=Math.round(pct*100)/100,q=q2ld();
+ let it=q.find(x=>x.id===id&&(x.uid||null)===(uid||null)&&!x.done);
+ const sv=(sentLd()[uid||"_"]||{})[id];
+ if(it){if(p>it.p){it.p=p;it.r=0;it.l=(opt&&opt.skipLegacy)?3:0;it.tries=0;it.nr=0;it.nl=0}}
+ else if(!sv||p>sv.p||(sv.r!==1&&!SUP.rrMissing)){q.push({id,k,lv,ls,p,uid:uid||null,t:Date.now(),tries:0,nr:0,nl:0,r:0,l:(opt&&opt.skipLegacy)?3:0,e:"",ek:""})}
+ q2sv(q);SUP.flush()};
+SUP.state=()=>{const uid=SUP.uid();if(!SUP.ses||!uid)return{k:"LOGGED_OUT",pend:q2ld().filter(x=>!x.done).length,sent:+localStorage.getItem("pl_sbcnt")||0,failed:0};
+ const q=q2ld().filter(x=>!x.done&&x.uid===uid);let k=q.length?"PENDING":"SUCCESS",w=null;
+ if(SUP.prof&&!SUP.prof.approved&&!SUP.prof.is_teacher&&q.length)w="PERMISSION_ERROR";
+ q.forEach(x=>{if(x.ek&&(!w||SSEV[x.ek]>SSEV[w]))w=x.ek});if(w)k=w;
+ const sy=SUP.sync;if(sy&&sy.kind&&sy.kind!=="SUCCESS"&&(SSEV[sy.kind]||0)>(SSEV[k]||0))k=sy.kind;
+ if(S.owner&&S.owner!==uid)k="OWNER_MISMATCH";
+ return{k,pend:q.length,sent:+localStorage.getItem("pl_sbcnt")||0,failed:q.filter(x=>x.ek&&x.tries>=3).length}};
+let _ft=0;
+SUP.flush=async(manual)=>{
+ if(SUP.fl){if(manual)SUP.rerun=1;return}if(!SUP.ses)return;const uid=SUP.uid();if(!uid)return;
+ if(!SUP.ok())return;if(!ownerOK(uid))return;
+ SUP.fl=1;let nextIn=0;
+ try{
+  adoptQ(uid);
+  let q=q2ld();const now=Date.now(),due=x=>x.uid===uid&&!x.done;
+  const fail=(x,e,rpc)=>{x.tries=(x.tries||0)+1;x.e=redact(e.message||"");x.ek=e.kind||SYK.RPC;const nx=Date.now()+backoff(x.ek,x.tries);if(rpc==="record_results")x.nr=nx;else x.nl=nx};
+  let stop=false;
+  /* (1) bảng kết quả mới: gửi theo lô, chỉ tin mục nào máy chủ trả về trong "ids" */
+  if(!SUP.rrMissing||manual||(SUP.rrAt&&now-SUP.rrAt>9e5)){
+   const todo=q.filter(x=>due(x)&&x.r===0&&(manual||now>=(x.nr||0)));
+   for(let i=0;i<todo.length&&!stop;i+=100){
+    const batch=todo.slice(i,i+100);
+    try{
+     const res=await SUP.rpc("record_results",{p_items:batch.map(x=>({id:x.id,k:x.k,lv:x.lv,ls:x.ls,p:x.p}))});
+     const ok=new Set(res&&res.ok===true&&Array.isArray(res.ids)?res.ids:[]);
+     batch.forEach(x=>{if(ok.has(x.id)){x.r=1;x.e="";x.ek=""}else fail(x,new SbErr("not_confirmed",{kind:SYK.VALID,status:200}),"record_results")});
+     SUP.rrMissing=0;persistQ(batch);
+    }catch(e){
+     if(e.kind===SYK.SCHEMA){SUP.rrMissing=1;SUP.rrAt=Date.now();break}
+     if(e.kind===SYK.DUP){batch.forEach(x=>{x.r=1});persistQ(batch);continue}
+     batch.forEach(x=>fail(x,e,"record_results"));persistQ(batch);
+     if(e.kind===SYK.RATE)nextIn=9000;
+     if([SYK.NETWORK,SYK.AUTH,SYK.PERM,SYK.RATE].includes(e.kind))stop=true}
+   }
+  }
+  /* (2) hàm cũ submit_result (huy chương, XP bảng cũ): làm tốt nhất có thể, không bao giờ xóa mục chưa được xác nhận ở nơi nào */
+  q=q2ld();
+  for(const x of q.filter(y=>due(y)&&y.l===0&&(y.r===1||SUP.rrMissing)&&(manual||Date.now()>=(y.nl||0)))){
+   if(stop)break;
+   try{
+    const r=await SUP.rpc("submit_result",{p_kind:x.k,p_lv:x.lv,p_ls:x.ls,p_pct:x.p});
+    x.l=1;if(x.r===1){x.e="";x.ek=""}CMX.stale=1;persistQ([x]);
+    if(r&&r.new_badges&&r.new_badges.length)toast("Bạn vừa nhận huy chương mới trên bảng vinh danh!")
+   }catch(e){
+    if(e.kind===SYK.DUP){x.l=1;persistQ([x]);continue}
+    if(e.kind===SYK.RATE){x.nl=Date.now()+9000;persistQ([x]);nextIn=9000;stop=true;break}
+    if([SYK.NETWORK,SYK.AUTH,SYK.PERM].includes(e.kind)){fail(x,e,"submit_result");persistQ([x]);stop=true;break}
+    if((e.kind===SYK.VALID||e.kind===SYK.SCHEMA)&&x.r===1){x.l=2;x.e=redact(e.message);x.ek="";persistQ([x]);continue}
+    fail(x,e,"submit_result");if(x.tries>=8&&x.r===1)x.l=2;persistQ([x])}
+  }
+  /* (3) mục đã được xác nhận thì đánh dấu thành công và gỡ khỏi hàng đợi */
+  q=q2ld();const sent=sentLd();let cnt=0;
+  q.forEach(x=>{if(x.uid===uid&&!x.done&&sinkDone(x)){x.done=1;const s=sent[uid]||(sent[uid]={});s[x.id]={p:x.p,r:x.r===1?1:0};cnt++}});
+  if(cnt){sentSv(sent);try{localStorage.setItem("pl_sbcnt",String((+localStorage.getItem("pl_sbcnt")||0)+cnt))}catch(e){}}
+  q2sv(q.filter(x=>!x.done));
+  if(!nextIn){const mine=q.filter(x=>x.uid===uid&&!x.done);const ts=[];mine.forEach(x=>{if(x.r===0&&!SUP.rrMissing)ts.push(x.nr||0);if(x.l===0&&(x.r===1||SUP.rrMissing))ts.push(x.nl||0)});if(SUP.rrMissing&&mine.length)ts.push((SUP.rrAt||0)+9e5);if(ts.length)nextIn=Math.max(5000,Math.min(...ts)-Date.now())}
+ }finally{SUP.fl=0}
+ if(SUP.rerun){SUP.rerun=0;return SUP.flush(true)}
+ clearTimeout(_ft);if(nextIn)_ft=setTimeout(()=>SUP.flush(),Math.min(nextIn,15*60e3));
+ if(route().pg==="comm"&&CMX.stale){CMX.stale=0;commLoad(1)}};
+/* chuyển hàng đợi cũ (pl_sbq) và danh sách bị từ chối (pl_sbrej) sang hàng đợi mới, không xóa bản cũ */
+SUP.migrateQ=()=>{try{if(localStorage.getItem("pl_sbmig2"))return;const q=q2ld(),have=new Set(q.map(x=>x.id+"|"+(x.uid||"")));let n=0;
+ [qld(),rejLd()].forEach(a=>a.forEach(x=>{if(!x||!x.k)return;const id=x.k+":"+x.lv+":"+x.ls;if(have.has(id+"|"))return;have.add(id+"|");q.push({id,k:x.k,lv:x.lv,ls:x.ls,p:+x.p||0,uid:null,t:Date.now(),tries:0,nr:0,nl:0,r:0,l:0,e:"",ek:""});n++}));
+ q2sv(q);localStorage.setItem("pl_sbmig2","1");if(n)SUP.log({rpc:"migrate",kind:"SUCCESS",msg:"đã chuyển "+n+" kết quả từ hàng đợi cũ"})}catch(e){}};
+
+const SLBL={SUCCESS:["Đã đồng bộ","ok"],PENDING:["Đang chờ gửi","wait"],NETWORK_ERROR:["Mất kết nối mạng, sẽ tự thử lại","bad"],AUTH_ERROR:["Phiên đăng nhập hết hạn, hãy đăng nhập lại","bad"],PERMISSION_ERROR:["Tài khoản chưa được duyệt hoặc không đủ quyền","bad"],VALIDATION_ERROR:["Máy chủ từ chối dữ liệu (đang giữ lại, không mất)","bad"],RPC_ERROR:["Máy chủ gặp lỗi, sẽ tự thử lại","bad"],SCHEMA_ERROR:["Máy chủ chưa cài đủ bảng/hàm (giáo viên cần chạy file SQL)","bad"],DUPLICATE:["Kết quả đã tồn tại","ok"],RATE_LIMIT:["Gửi quá nhanh, đang chờ","wait"],OWNER_MISMATCH:["Thiết bị đang chứa tiến độ của tài khoản khác","bad"],LOGGED_OUT:["Chưa đăng nhập","wait"]};
+
+
+
+
 const sbEm=u=>u.toLowerCase()+"@pinglaoshi.app",okU=u=>/^[a-z0-9_]{3,20}$/.test(u.toLowerCase());
 SUP.ok=()=>!!(SUP.ses&&SUP.prof&&(SUP.prof.approved||SUP.prof.is_teacher));
 SUP.errTxt=m=>{m=String(m||"");return /Could not find the function|schema cache|PGRST20|does not exist|http404/i.test(m)?"Máy chủ chưa cài bảng xếp hạng. Giáo viên cần chạy file pinglaoshi_supabase.sql trong Supabase (SQL Editor → Run).":/permission denied|http40[13]/i.test(m)?"Máy chủ từ chối truy cập. Hãy chạy lại file pinglaoshi_supabase.sql rồi thử lại.":m=="net"?"Không kết nối được máy chủ. Hãy kiểm tra mạng.":/already registered|already exists/i.test(m)?"Tên đăng nhập này đã có người dùng.":/Invalid login/i.test(m)?"Sai tên đăng nhập hoặc mật khẩu.":/at least 6|weak/i.test(m)?"Mật khẩu cần tối thiểu 6 ký tự.":/rate limit/i.test(m)?"Máy chủ đang giới hạn gửi email. Giáo viên cần tắt 'Confirm email' trong Supabase (Authentication → Sign In / Providers → Email), rồi thử lại sau ít phút.":m=="confirm"?"Máy chủ đang bật xác nhận email. Giáo viên cần tắt 'Confirm email' trong Supabase.":m=="not_approved"?"Tài khoản chưa được giáo viên duyệt.":m=="auth"?"Phiên đăng nhập đã hết, hãy đăng nhập lại.":m=="not_logged_in"?"Chưa đăng nhập.":m}
-SUP.logout=()=>{SUP.ses=null;SUP.prof=undefined;try{localStorage.removeItem("pl_sbp")}catch(e){};SUP.keep();CMX.lb=CMX.hl=null;try{localStorage.removeItem(SBQ)}catch(e){}};
+
 /* hàng đợi gửi kết quả bài làm lên máy chủ (XP do máy chủ tự tính) */
 const qld=()=>{try{return JSON.parse(localStorage.getItem(SBQ))||[]}catch(e){return[]}},qsv=q=>{try{localStorage.setItem(SBQ,JSON.stringify(q.slice(-800)))}catch(e){}};
 /* kết quả bị máy chủ từ chối được giữ lại để gửi lại, không xóa */
 const rejLd=()=>{try{return JSON.parse(localStorage.getItem("pl_sbrej"))||[]}catch(e){return[]}},rejSv=q=>{try{localStorage.setItem("pl_sbrej",JSON.stringify(q.slice(-300)))}catch(e){}};
-SUP.drop=rejLd().length;
+SUP.drop=0;SUP.migrateQ();
 function rejWhy(){const j=rejLd();if(!j.length)return"";const e=j[j.length-1].e||"";
  if(j.some(x=>x.lv>=5))return"Máy chủ có thể chưa hỗ trợ khóa YCT 1 (cấp độ 5).";
  if(j.some(x=>x.ls>15))return"Máy chủ có thể chưa nhận các bài số lớn hơn 15.";
  return e?"Lý do từ máy chủ: "+e:""}
-SUP.enq=(k,lv,ls,pct)=>{if(!SUP.ses)return;const q=qld();q.push({k,lv,ls,p:Math.round(pct*100)/100});qsv(q);SUP.flush()};
-SUP.flush=async()=>{if(SUP.fl||!SUP.ok())return;SUP.fl=1;let again=0;
- try{const q=qld();while(q.length){const it=q[0];try{const r=await SUP.rpc("submit_result",{p_kind:it.k,p_lv:it.lv,p_ls:it.ls,p_pct:it.p});q.shift();qsv(q);CMX.stale=1;if(r&&r.new_badges&&r.new_badges.length)toast("Bạn vừa nhận huy chương mới trên bảng vinh danh!")}
-  catch(e){const m=e.message;if(m=="too_fast"){again=1;break}if(m=="net"||m=="auth"||m=="not_approved")break;{const j=rejLd();j.push({k:it.k,lv:it.lv,ls:it.ls,p:it.p,e:String(m).slice(0,80)});rejSv(j);SUP.drop=j.length;SUP.lastErr=m}q.shift();qsv(q)}}}
- finally{SUP.fl=0}
- if(again)setTimeout(SUP.flush,9000);if(route().pg=="comm"&&CMX.stale){CMX.stale=0;commLoad(1)}};
+
 const _aw3=award;award=function(...a){const o=_aw3(...a);if(o)SUP.enq(a[0],a[1],a[2],a[3]);return o};
 setInterval(()=>{if(document.hidden)return;SUP.flush();if(route().pg=="comm"&&SUP.ok())commLoad(1)},20000);
 document.addEventListener("visibilitychange",()=>{if(!document.hidden&&route().pg=="comm"&&SUP.ok())commLoad(1)});
 /* giao diện */
 const escx=t=>String(t==null?"":t).replace(/[<>&"]/g,"");
-const BD=[["xp","总经验排行榜","Xếp hạng tổng XP","r_xp",r=>r.xp+" XP","Tổng XP do máy chủ tính từ kết quả bài làm đã gửi (mỗi mốc chỉ cộng một lần). Bằng điểm: nhiều bài hoàn thành hơn → đạt XP sớm hơn → tên theo A–Z."],
-["les","学习达人榜","Số bài hoàn thành","r_lessons",r=>r.lessons+" bài","Đếm số bài học đã làm đủ Luyện tập, Ghép đôi và Dịch câu. Bằng điểm: XP cao hơn → đạt sớm hơn."],
-["str","勤奋之星榜","Chuỗi ngày học liên tiếp","r_streak",r=>r.cur_streak+" ngày","Số ngày học liên tiếp đang giữ (tính theo giờ Việt Nam, nghỉ một ngày là về 0). Bằng điểm: chuỗi dài nhất từng đạt → XP."],
-["tst","高分学霸榜","Thành tích kiểm tra","r_test",r=>Math.round(r.test_score)+"/400","Tổng điểm cao nhất của 4 bài kiểm tra lớn (tối đa 400). Bằng điểm: làm nhiều bài kiểm tra hơn → XP cao hơn."],
-["med","成就收藏榜","Số huy chương","r_medals",r=>r.medals+" huy chương","Đếm huy chương do máy chủ xác minh (nhóm học tập, kiên trì và kinh nghiệm). Bằng điểm: XP cao hơn → nhận huy chương sớm hơn."]];
+const BD=[["xp","总经验排行榜","Xếp hạng tổng XP","r_xp",r=>NV(r,"xp")+" XP","Tổng XP do máy chủ tính từ kết quả bài làm đã gửi (mỗi mốc chỉ cộng một lần). Bằng điểm: nhiều bài hoàn thành hơn → đạt XP sớm hơn → tên theo A–Z."],
+["les","学习达人榜","Số bài hoàn thành","r_lessons",r=>NV(r,"lessons")+" bài","Đếm số bài học đã làm đủ Luyện tập, Ghép đôi và Dịch câu. Bằng điểm: XP cao hơn → đạt sớm hơn."],
+["str","勤奋之星榜","Chuỗi ngày học liên tiếp","r_streak",r=>NV(r,"cur_streak")+" ngày","Số ngày học liên tiếp đang giữ (tính theo giờ Việt Nam, nghỉ một ngày là về 0). Bằng điểm: chuỗi dài nhất từng đạt → XP."],
+["tst","高分学霸榜","Thành tích kiểm tra","r_test",r=>(NV(r,"test_score")==="—"?"—":Math.round(r.test_score))+"/400","Tổng điểm cao nhất của 4 bài kiểm tra lớn (tối đa 400). Bằng điểm: làm nhiều bài kiểm tra hơn → XP cao hơn."],
+["med","成就收藏榜","Số huy chương","r_medals",r=>NV(r,"medals")+" huy chương","Đếm huy chương do máy chủ xác minh (nhóm học tập, kiên trì và kinh nghiệm). Bằng điểm: XP cao hơn → nhận huy chương sớm hơn."]];
 const PZ=["金牌学霸","银牌学霸","铜牌学霸"];
 const pnd=r=>`<span class="lbp">${pdr(r,"idle")}</span>`;
 function cmShell(h){return`<h2 class="h2 hz">学习荣誉榜 <small style="font-size:14px;font-weight:500">Vinh danh học viên xuất sắc</small></h2>`+h}
@@ -1457,8 +1603,8 @@ async function cmJoin(){try{SUP.setP(await SUP.rpc("join_class",{p_display:$("#c
 function cmOut(){SUP.logout();SUP.setP(undefined);setRender();commView()}
 function cmNeed(msg){return cmShell(`<div class="soon">${msg}<br><button class="pri" style="margin-top:12px" onclick="setOpen(1)">Mở Cài đặt tài khoản</button></div>`)}
 function cmBoard(){const L=CMX.lb,H=CMX.hl||{},b=BD.find(x=>x[0]==CMX.tab)||BD[0],k=b[3],rows=[...L].sort((x,y)=>x[k]-y[k]),me=L.find(r=>r.is_me),top=rows.slice(0,3);
- const pod=[1,0,2].filter(i=>top[i]).map(i=>{const r=top[i];return`<div class="pd p${i+1}"><div class="pz hz">${PZ[i]}</div>${pnd(r)}<b>${escx(r.display_name)}</b><small>Cấp ${r.panda_lvl} · ${r.xp} XP</small>${CMX.tab!="xp"?`<small class="bv">${b[4](r)}</small>`:""}<div class="pb"><span>${i+1}</span></div></div>`}).join("");
- const row=r=>`<div class="lr ${r.is_me?"me":""}" onclick="cmVisit(${L.indexOf(r)})" style="cursor:pointer" ${r.is_me?'id="cmme"':""}><b class="rk">${r[k]}</b>${pnd(r)}<div class="nm"><b>${escx(r.display_name)}${r.is_me?" (bạn)":""}</b><small>Cấp ${r.panda_lvl}${CMX.tab!="xp"?" · "+b[4](r):""}</small></div><div class="nu"><b>${r.xp}</b><small>XP</small></div><div class="nu"><b>${r.lessons}</b><small>bài</small></div><div class="nu"><b>${r.medals}</b><small>HC</small></div></div>`;
+ const pod=[1,0,2].filter(i=>top[i]).map(i=>{const r=top[i];return`<div class="pd p${i+1}"><div class="pz hz">${PZ[i]}</div>${pnd(r)}<b>${escx(r.display_name)}</b><small>${LVT(r)} · ${NV(r,"xp")} XP</small>${CMX.tab!="xp"?`<small class="bv">${b[4](r)}</small>`:""}<div class="pb"><span>${i+1}</span></div></div>`}).join("");
+ const row=r=>`<div class="lr ${r.is_me?"me":""}" onclick="cmVisit(${L.indexOf(r)})" style="cursor:pointer" ${r.is_me?'id="cmme"':""}><b class="rk">${r[k]}</b>${pnd(r)}<div class="nm"><b>${escx(r.display_name)}${r.is_me?" (bạn)":""}</b><small>${LVT(r)}${CMX.tab!="xp"?" · "+b[4](r):""}</small></div><div class="nu"><b>${NV(r,"xp")}</b><small>XP</small></div><div class="nu"><b>${NV(r,"lessons")}</b><small>bài</small></div><div class="nu"><b>${NV(r,"medals")}</b><small>HC</small></div></div>`;
  const hl=(t,s,a,e)=>`<div class="cd hc"><h3 class="hz">${t}</h3><small class="qh">${s}</small>${a&&a.length?`<ol>${a.map(e).join("")}</ol>`:'<p class="qh">Chưa có ai trong tuần này.</p>'}</div>`;
  const hist={};(H.history||[]).forEach(x=>{(hist[x.week_start]=hist[x.week_start]||[]).push(x)});
  return cmShell(`<div class="cmme"><div><b>${escx(SUP.prof.display_name)}</b><small> · hạng <b>#${me?me[k]:"–"}</b>/${L.length} (${b[1]})</small></div><div><button class="sw" onclick="document.querySelector('#cmme')&&document.querySelector('#cmme').scrollIntoView({block:'center',behavior:'smooth'})">Đến vị trí của tôi</button> <button class="sw" onclick="cmOut()">Đăng xuất</button></div></div>
@@ -1575,7 +1721,7 @@ function stage(top,fi,play,b){const R=(n,a)=>Array.from({length:n},(_,j)=>`<i st
   if(!r)return`<div class="hh-s hh-s${n}" style="--d:${d}s"><div class="hh-b e"><span class="hh-n">${n}</span><small class="hh-x">Chờ người chinh phục</small></div></div>`;
   const t=ttl(r,n),k=fi(r);
   return`<div class="hh-s hh-s${n}" style="--d:${d}s"><div class="hh-p" role="button" tabindex="0" aria-label="Tham quan nhà ${escx(r.display_name)}" onclick="cmVisit(${k})" onkeydown="if(event.key=='Enter')cmVisit(${k})"><div class="hh-a"></div><div class="hh-pt">${R(n==1?7:4,.5)}</div>${n==1?CR:""}${pdr(r,"")}</div>
-<div class="hh-b"><span class="hh-n">${n}</span><b class="hh-nm">${escx(r.display_name)}</b><span class="hh-t hz" title="${t[1]}">${t[0]}</span><small class="hh-x">Cấp ${r.panda_lvl} · ${r.xp} XP</small><button class="hh-v" onclick="cmVisit(${k})">${hi("home")}<span class="hz">参观小家</span></button></div></div>`}).join("");
+<div class="hh-b"><span class="hh-n">${n}</span><b class="hh-nm">${escx(r.display_name)}</b><span class="hh-t hz" title="${t[1]}">${t[0]}</span><small class="hh-x">${LVT(r)} · ${NV(r,"xp")} XP</small><button class="hh-v" onclick="cmVisit(${k})">${hi("home")}<span class="hz">参观小家</span></button></div></div>`}).join("");
  const sd=S.snd?`<button class="hh-sb" onclick="hTog()" aria-pressed="${HS.pref}" aria-label="${HS.pref?"Tắt nhạc":"Bật nhạc"}" title="${HS.pref?"Tắt nhạc":"Bật nhạc"}">${hi(HS.pref?"vol":"music")}</button><input type="range" min="0" max="1" step=".05" value="${HS.vol}" oninput="hVol(this.value)" aria-label="Âm lượng">`:`<span class="hh-sb" title="Âm thanh đang tắt trong Cài đặt">${hi("mute")}</span>`;
  return`<div class="hh ${play&&motionOn()?"in":""} ${motionOn()?"":"nomo"}"><div class="hh-cf">${R(10,.8)}</div><div class="hh-hd"><div>${LN}</div><div class="hh-rb"><b class="hz">${b[1]}</b><small>${b[2]}</small></div><div class="hh-sd">${sd}</div></div><div class="hh-row">${sl}</div><div class="hh-fl"></div></div>`}
 const _cb4=cmBoard;cmBoard=function(){let h=_cb4();const L=CMX.lb,b=BD.find(x=>x[0]==CMX.tab)||BD[0],k=b[3],top=[...L].sort((x,y)=>x[k]-y[k]).slice(0,3).filter(r=>r.xp>0||r.lessons>0||L.length<=3);
@@ -1591,7 +1737,7 @@ function cmVisit(i){const r=CMX.lb&&CMX.lb[i];if(!r)return;sfx("buy");const t=tt
  o.innerHTML=`<div class="in2"><button class="pri" onclick="cmBack()">${hi("back")} Về bảng vinh danh</button><h2 class="h2 hz" style="margin-top:10px">${nm} 的小家 <small style="font-size:13px;font-weight:500">Nhà của ${nm}</small></h2>
 <div class="scene"><svg viewBox="0 0 360 230" class="sc">${BG.room}${pdr(r,"idle",'x="110" y="84" width="140" height="140"')}</svg></div>
 <p class="cen"><b class="hz" style="color:var(--red)">${t[0]}</b> · <small class="qh">${t[1]} · ${PN[lv-1][0]} (cấp ${lv})</small></p>
-<div class="vst"><div><b>${r.xp}</b><small>Tổng XP</small></div><div><b>${r.lessons}</b><small>Bài hoàn thành</small></div><div><b>${r.cur_streak}</b><small>Ngày học liên tiếp</small></div><div><b>${Math.round(r.test_score)}/400</b><small>Điểm kiểm tra</small></div><div><b>${r.medals}</b><small>Huy chương</small></div><div><b>${CMX.lb.length}</b><small>Thành viên lớp</small></div></div>
+<div class="vst"><div><b>${NV(r,"xp")}</b><small>Tổng XP</small></div><div><b>${NV(r,"lessons")}</b><small>Bài hoàn thành</small></div><div><b>${r.cur_streak}</b><small>Ngày học liên tiếp</small></div><div><b>${Math.round(r.test_score)}/400</b><small>Điểm kiểm tra</small></div><div><b>${NV(r,"medals")}</b><small>Huy chương</small></div><div><b>${CMX.lb.length}</b><small>Thành viên lớp</small></div></div>
 <div class="vrk">${BD.map(b=>`<span>${b[1]} #${r[b[3]]}</span>`).join("")}</div>
 <div class="cd" style="margin-top:12px"><b class="hz">房间 · 花园 · 宠物</b><p class="qh">Nội thất, khu vườn và thú nuôi của ${nm} chưa được lưu lên máy chủ, nên mình chưa hiển thị (không dựng đồ giả). Sẽ mở khi bổ sung dữ liệu nhà/vườn có RLS.</p></div>
 <div class="rw"><button class="sw" onclick="cmHeart()">${hi("heart")} Thả tim</button><button class="sw" onclick="cmBack()">Quay lại</button></div></div>`;o.scrollTop=0;o.querySelector("button").focus()}
@@ -1910,7 +2056,7 @@ PG.shop=function(){if(SH.cos&&SH.c!="outfit")SH.cos=0;if(SH.cos)SH.c="outfit";_s
 /* cấp gấu trúc thật trên bảng xếp hạng */
 const _rpc=SUP.rpc;
 SUP.rpc=async function(n,a){const r=await _rpc.call(SUP,n,a);
- if(n=="get_leaderboard"&&Array.isArray(r))r.forEach(x=>{const l=x.is_me?S.lvl:Math.round(+(x.panda_eq&&x.panda_eq.lvl));if(l>=1&&l<=5){x._rl=l;x.panda_lvl=(x.is_me||x.xp>0||x.lessons>0)?l:1}});return r};
+ if(n=="get_leaderboard"&&Array.isArray(r))r.forEach(x=>{const l=x.is_me?S.lvl:Math.round(+(x.panda_eq&&x.panda_eq.lvl));if(l>=1&&l<=5){x._rl=l;x.panda_lvl=l}});return r};
 const roomIds10=()=>IT.filter(i=>i.cat=="room"&&S.place[i.id]&&S.inv[i.id]).map(i=>i.id);
 const gardenSnap=()=>({g:IT.filter(i=>i.cat=="garden"&&S.place[i.id]).map(i=>{const p=lpos(i.id);return[i.id,Math.round(p[0]),Math.round(p[1]),p[2]?1:0]}),b:bstage(S.bam.pts),se:curSeason(),s:starsOf(S.xp),p:okPet(S.pet),l:S.lvl});
 cosSync=function(){const c=PCOL(),col={dk:c.dk,lt:c.lt,bl:c.bl},eq=S.eq||{},pet=okPet(S.pet),room=roomIds10(),lvl=S.lvl,call=e=>SUP.rpc("set_cosmetics",{p_name:null,p_eq:e});
@@ -2179,15 +2325,15 @@ cmBoard=function(){let h=_cb17();
   const ready=SUP.sync&&SUP.sync.ready;if(!ready)return h;
   const agoV=iso=>{const m=Math.max(0,Math.round((Date.now()-new Date(iso).getTime())/6e4));return m<60?m+" phút trước":m<1440?Math.round(m/60)+" giờ trước":Math.round(m/1440)+" ngày trước"};
   const DAY=864e5,now=Date.now(),lb=CMX.lb||[],
-   miss=lb.filter(r=>!r.is_me&&!r._p),stale=lb.filter(r=>!r.is_me&&r._p&&r._t&&now-new Date(r._t).getTime()>3*DAY);
+   miss=lb.filter(r=>!r.is_me&&(r._st==="nodata"||r._st==="ambiguous"||r._st==="error")),stale=lb.filter(r=>!r.is_me&&r._p&&r._t&&now-new Date(r._t).getTime()>3*DAY);
   if(!miss.length&&!stale.length)return h;
   const li=(r,t)=>`<li><b>${escx(r.display_name)}</b> <small>${t}</small></li>`;
-  const box=`<details class="cd" open><summary class="hz">Cần kiểm tra đồng bộ (${miss.length+stale.length})</summary><p class="qh">Máy chủ chưa nhận được dữ liệu học của các bạn dưới đây (hoặc đã lâu không cập nhật), nên bảng xếp hạng hiện 0 hoặc số cũ. Thường do bạn ấy chưa mở bản web mới, đăng nhập ở trình duyệt khác (Safari, Messenger và Zalo lưu dữ liệu riêng), hoặc phiên đăng nhập đã hết. Hãy nhắn bạn mở lại web bằng link mới, đăng nhập, rồi vào Cài đặt → Chẩn đoán đồng bộ → Gửi lại toàn bộ kết quả.</p><ul>${miss.map(r=>li(r,"chưa có dữ liệu")).join("")}${stale.map(r=>li(r,"cập nhật lần cuối "+agoV(r._t))).join("")}</ul></details>`;
+  const box=`<details class="cd" open><summary class="hz">Cần kiểm tra đồng bộ (${miss.length+stale.length})</summary><p class="qh">Máy chủ chưa nhận được dữ liệu học của các bạn dưới đây (hoặc đã lâu không cập nhật), nên bảng xếp hạng hiện 0 hoặc số cũ. Thường do bạn ấy chưa mở bản web mới, đăng nhập ở trình duyệt khác (Safari, Messenger và Zalo lưu dữ liệu riêng), hoặc phiên đăng nhập đã hết. Hãy nhắn bạn mở lại web bằng link mới, đăng nhập, rồi vào Cài đặt → Chẩn đoán đồng bộ → Gửi lại toàn bộ kết quả.</p><ul>${miss.map(r=>li(r,r._st==="ambiguous"?"trùng tên, chưa ghép được":r._st==="error"?"lỗi tải dữ liệu":"chưa có dữ liệu")).join("")}${stale.map(r=>li(r,"cập nhật lần cuối "+agoV(r._t))).join("")}</ul></details>`;
   return h.replace('<p class="qh cen">Tự làm mới',box+'<p class="qh cen">Tự làm mới')}catch(e){return h}};
 const _cv17=cmVisit;
 cmVisit=function(i){_cv17(i);try{const r=CMX.lb&&CMX.lb[i],o=document.querySelector("#vis");if(!o||!r||r.is_me)return;
- if(r._rl>1&&!(r.xp>0||r.lessons>0)){const p=o.querySelector("p.cen");
-  if(p)p.insertAdjacentHTML("afterend",`<p class="qh cen" style="color:var(--red)">Bạn này chưa có kết quả nào được ghi nhận trên máy chủ nên XP và số bài đang là 0.</p>`)}}catch(e){}};
+ if(r._st==="nodata"||r._st==="ambiguous"||r._st==="error"){const p=o.querySelector("p.cen");
+  if(p)p.insertAdjacentHTML("afterend",`<p class="qh cen" style="color:var(--red)">${r._st==="ambiguous"?"Có nhiều tài khoản trùng tên hiển thị nên chưa ghép được dữ liệu.":r._st==="error"?"Chưa tải được dữ liệu đồng bộ của bạn này (lỗi tải).":"Chưa có dữ liệu đồng bộ của bạn này (khác với 0 điểm)."}</p>`)}}catch(e){}};
 const _home17=home;
 home=function(){_home17();try{if(SUP.ses&&!(SUP.sync&&SUP.sync.ok)&&(SUP.drop||0)>0){const a=document.querySelector("#app");
  if(a&&!a.querySelector(".sbw"))a.insertAdjacentHTML("afterbegin",`<div class="sbw">Có <b>${SUP.drop}</b> kết quả học tập chưa được ghi lên bảng xếp hạng. ${escx(rejWhy())} <a href="#comm">Xem và gửi lại</a></div>`)}}catch(e){}};
@@ -2219,7 +2365,7 @@ function build(){
  return{p_name:SUP.prof.display_name,p_pub:pub,p_progress:prog}}
 /* khôi phục tiến độ đã lưu trên tài khoản (máy mới, trình duyệt mới, xóa dữ liệu) trước khi gửi bản của máy này */
 function mergeRemote(d){
- const pr=d&&d.progress;if(!pr||typeof pr!=="object")return;
+ const pr=d&&d.progress;if(!pr||typeof pr!=="object")return 0;
  const fresh=!Object.keys(S.done||{}).length&&!(S.xp>0);let ch=0;
  S.done=S.done||{};S.best=S.best||{};S.levels=S.levels||[1];
  const dn=pr.done&&typeof pr.done==="object"?pr.done:{},bs=pr.best&&typeof pr.best==="object"?pr.best:{};
@@ -2235,29 +2381,46 @@ function mergeRemote(d){
   const pu=d.pub&&typeof d.pub==="object"?d.pub:{};
   if(pu.eq&&typeof pu.eq==="object")S.eq=Object.assign({},pu.eq,S.eq||{});
   if(pu.pet&&!S.pet)S.pet=pu.pet;ch++}
- if(ch){save();try{toast("Đã khôi phục tiến độ từ tài khoản của bạn")}catch(e){}try{render()}catch(e){}}}
+ if(ch){save();try{toast("Đã khôi phục tiến độ từ tài khoản của bạn")}catch(e){}try{render()}catch(e){}}
+ return ch}
+SY.mergeRemote=mergeRemote;
+function snapErr(e,rpc){
+ const k=e.kind||(e.message==="net"?SYK.NETWORK:SYK.RPC);
+ SY.ok=0;SY.kind=k;SY.err=k===SYK.SCHEMA?"missing":k===SYK.NETWORK?"net":k===SYK.AUTH?"auth":(e.message||"err");
+ SY.tries=(SY.tries||0)+1;SY.hold=Date.now()+backoff(k,SY.tries);SY.lastErr={t:Date.now(),rpc,kind:k,status:e.status||0,code:e.code||"",msg:redact(e.message)};
+ SUP.log({rpc,kind:k,status:e.status||0,code:e.code||"",msg:e.message,tries:SY.tries,data:rpc==="get_my_data"?"restore":"snapshot"});stNote()}
 async function restore(){
  if(SY.restored)return true;
  try{const d=await SUP.rpc("get_my_data");SY.v2=true;SY.restored=1;if(d)mergeRemote(d);return true}
- catch(e){if(missing(e.message)){SY.restored=1;return true}
-  SY.err=e.message=="net"?"net":(e.message||"err");return false}}
+ catch(e){if(e.kind===SYK.SCHEMA){SY.restored=1;return true}snapErr(e,"get_my_data");return false}}
 async function send(force){
  if(!SUP.ok()||!SUP.ses||SY.busy)return;
- if(!SY.restored){SY.busy=1;let ok=false;try{ok=await restore()}catch(e){}SY.busy=0;if(!ok){stNote();return}}
- let b;try{b=build()}catch(e){SY.ok=0;SY.err="build: "+(e&&e.message||e);stNote();return}
+ const uid=SUP.uid();if(!uid)return;
+ if(!ownerOK(uid)){SY.kind="OWNER_MISMATCH";stNote();return}
+ if(!force&&Date.now()<(SY.hold||0))return;
+ if(!SY.restored){SY.busy=1;let ok=false;try{ok=await restore()}catch(e){}SY.busy=0;if(!ok)return}
+ let b;try{b=build()}catch(e){snapErr(new SbErr("build: "+(e&&e.message||e),{kind:SYK.VALID}),"build");return}
  const sig=JSON.stringify([b.p_pub,b.p_progress]);
  if(!force&&sig===SY.sig)return;
  const psig=JSON.stringify(b.p_progress),slim=!force&&SY.v2&&psig===SY.psig&&Date.now()-(SY.pt||0)<6e5;
  SY.busy=1;
- try{await SUP.rpc("sync_me",slim?Object.assign({},b,{p_progress:null}):b);SY.sig=sig;if(!slim){SY.psig=psig;SY.pt=Date.now()}SY.ok=1;SY.ready=1;SY.t=Date.now();SY.err="";SY.last=Date.now()}
- catch(e){SY.ok=0;SY.err=missing(e.message)?"missing":(e.message||"err");if(e.message=="net"||e.message=="auth")SY.err=e.message}
+ try{
+  const r=await SUP.rpc("sync_me",slim?Object.assign({},b,{p_progress:null}):b);
+  if(!(r&&r.ok===true))throw new SbErr("not_confirmed",{kind:SYK.VALID,status:200});
+  SY.sig=sig;if(!slim){SY.psig=psig;SY.pt=Date.now()}SY.ok=1;SY.ready=1;SY.t=Date.now();SY.err="";SY.kind="SUCCESS";SY.tries=0;SY.hold=0;SY.last=Date.now();SY.lastErr=null}
+ catch(e){snapErr(e,"sync_me")}
  SY.busy=0;stNote()}
 SY.force=()=>send(1);
 let tm=0;
 function sched(ms){clearTimeout(tm);const wait=Math.max(ms||1500,10000-(Date.now()-SY.last));tm=setTimeout(()=>{send(0)},Math.max(0,wait))}
 const _save=save;save=function(){const r=_save.apply(this,arguments);try{if(SUP.ses&&SUP.prof)sched(1500)}catch(e){}return r};
-function ka(){try{if(!SUP.ok()||!SUP.ses||!SY.restored)return;const body=JSON.stringify(build());if(body.length>60000)return;
- fetch(SBU+"/rest/v1/rpc/sync_me",{method:"POST",keepalive:true,headers:{apikey:SBK,"Content-Type":"application/json",Authorization:"Bearer "+SUP.ses.at},body})}catch(e){}}
+function ka(){try{
+ if(!SUP.ok()||!SUP.ses||!SY.restored)return;const uid=SUP.uid();if(!uid||S.owner!==uid)return;
+ let b=build(),body=JSON.stringify(b);
+ if(body.length>60000){if(!SY.v2)return;b=Object.assign({},b,{p_progress:null});body=JSON.stringify(b);if(body.length>60000)return}
+ SUP.log({rpc:"sync_me",kind:"PENDING",data:"ka",msg:"gửi khi đóng trang (chưa được xác nhận; sẽ gửi lại lần mở sau)"});
+ /* khi trang đóng, trình duyệt thường hủy cả phản hồi: không bao giờ coi đây là đã lưu thành công */
+ fetch(SBU+"/rest/v1/rpc/sync_me",{method:"POST",keepalive:true,headers:{apikey:SBK,"Content-Type":"application/json",Authorization:"Bearer "+SUP.ses.at},body}).then(r=>{if(!r.ok)SUP.log({rpc:"sync_me",kind:sbClass(r.status,null,"http"+r.status),status:r.status,data:"ka",msg:"phản hồi lỗi khi gửi lúc đóng trang"})}).catch(()=>{})}catch(e){}}
 document.addEventListener("visibilitychange",()=>{if(document.hidden)ka();else sched(500)});
 addEventListener("pagehide",ka);
 setInterval(()=>{if(!document.hidden)sched(0)},30000);
@@ -2266,32 +2429,34 @@ setTimeout(()=>sched(1200),2500);
 /* ---- ghi chú trạng thái lưu ---- */
 function stNote(){try{const a=document.querySelector("#app");if(!a||route().pg!="comm")return;const old=document.querySelector("#syncst");if(old)old.remove();
  const m=document.querySelector("#app .cmme");if(!m||!SUP.ok())return;
- let h;
- if(SY.ok)h=`<p id="syncst">✓ Kết quả học, phòng và vườn của bạn được tự động lưu (lần cuối ${new Date(SY.t).toLocaleTimeString("vi-VN",{hour:"2-digit",minute:"2-digit"})}).</p>`;
- else if(SY.err=="missing")h=SUP.prof.is_teacher?`<p id="syncst" class="err">Tính năng tự động lưu chưa được cài: giáo viên chạy file pinglaoshi_sync.sql trong Supabase (SQL Editor → Run).</p>`:"";
- else if(SY.err)h=`<p id="syncst" class="err">Chưa lưu được lên máy chủ (${escx(SY.err=="net"?"mất mạng":SY.err)}). Ứng dụng sẽ tự thử lại.</p>`;
- else h="";
- if(h)m.insertAdjacentHTML("afterend",h)}catch(e){}}
+ const st=SUP.state(),l=SLBL[st.k]||[st.k,"bad"],t=SY.t?new Date(SY.t).toLocaleTimeString("vi-VN",{hour:"2-digit",minute:"2-digit"}):"";
+ m.insertAdjacentHTML("afterend",`<p id="syncst" class="${l[1]=="bad"?"err":""}"><span class="stc ${l[1]}">${l[0]}</span> Chờ gửi: <b>${st.pend}</b> · Đã gửi: <b>${st.sent}</b>${st.failed?` · Lỗi: <b>${st.failed}</b>`:""}${t?` · Lưu hồ sơ lúc ${t}`:""}${st.k==="OWNER_MISMATCH"?` <button class="sw" onclick="dgxTakeover()">Dùng tài khoản này trên thiết bị</button>`:""}</p>`)}catch(e){}}
 const _cvw=commView;commView=function(){_cvw();stNote()};
 /* ---- đọc dữ liệu của mọi người chơi và gộp vào bảng xếp hạng ---- */
 const rk=(arr,v,f)=>{[...arr].sort((a,b)=>(+b[v]||0)-(+a[v]||0)||(a[f]||1e9)-(b[f]||1e9)||String(a.display_name).localeCompare(String(b.display_name))).forEach((r,i)=>{r[f]=i+1})};
 const _rpc=SUP.rpc;
 const num=v=>{v=+v;return isFinite(v)?v:0};
+const UUIDR=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 function norm(x){x.display_name=x.display_name==null?"?":String(x.display_name);["xp","lessons","medals","cur_streak","test_score"].forEach(k=>{x[k]=num(x[k])});let e=x.panda_eq;if(typeof e==="string"){try{e=JSON.parse(e)}catch(_){e=null}}x.panda_eq=(e&&typeof e==="object"&&!Array.isArray(e))?e:{};return x}
-const PM={},PT={t:null,full:0},nk=s=>String(s).trim().toLowerCase();
+const PM={},PN={},PT={t:null,full:0},nk=s=>String(s).trim().toLowerCase();
+const rowKey=x=>{const u=String(x.user_id||x.uid||x.id||"").toLowerCase();return UUIDR.test(u)?u:null};
+/* tải dữ liệu người chơi: chỉ phần thay đổi, mỗi 10 phút tải lại toàn bộ; khóa theo UUID tài khoản */
 async function players(){
  const delta=SY.v2!==false&&!!PT.t&&Date.now()-PT.full<6e5;
  let ps;
  try{ps=await _rpc.call(SUP,"get_players",SY.v2===false?undefined:{p_since:delta?new Date(new Date(PT.t).getTime()-5000).toISOString():null});if(SY.v2!==false)SY.v2=true}
- catch(e){if(SY.v2!==false&&/p_since|Could not find the function|schema cache|PGRST202/i.test(String(e.message))){SY.v2=false;ps=await _rpc.call(SUP,"get_players")}else throw e}
+ catch(e){if(SY.v2!==false&&e.kind===SYK.SCHEMA&&/p_since|get_players/i.test(String(e.message))){SY.v2=false;ps=await _rpc.call(SUP,"get_players")}else throw e}
  if(!delta||SY.v2===false){Object.keys(PM).forEach(k=>{delete PM[k]});PT.full=Date.now()}
- (ps||[]).forEach(p=>{if(!p||p.name==null)return;PM[nk(p.name)]=p;if(p.t&&(!PT.t||new Date(p.t)>new Date(PT.t)))PT.t=p.t});
+ (ps||[]).forEach(p=>{if(!p)return;const u=String(p.uid||p.user_id||"").toLowerCase(),key=UUIDR.test(u)?u:("n:"+nk(p.name));p.uid=UUIDR.test(u)?u:null;PM[key]=p;if(p.t&&(!PT.t||new Date(p.t)>new Date(PT.t)))PT.t=p.t});
+ Object.keys(PN).forEach(k=>{delete PN[k]});Object.keys(PM).forEach(k=>{const n=nk(PM[k].name);(PN[n]=PN[n]||[]).push(k)});
  SY.ready=1;return PM}
-function fromPlayer(p){const pu=p.pub||{};return{display_name:String(p.name),is_me:!!(SUP.prof&&nk(SUP.prof.display_name)===nk(p.name)),xp:num(pu.xp),lessons:num(pu.lessons),medals:0,panda_lvl:1,panda_eq:{},cur_streak:num(pu.run),test_score:num(pu.test),r_xp:0,r_lessons:0,r_streak:0,r_test:0,r_medals:1}}
+function fromPlayer(p){const pu=p.pub&&typeof p.pub==="object"?p.pub:{},st=p.stats&&typeof p.stats==="object"?p.stats:null,lv=Math.round(num(pu.lvl));
+ return{display_name:String(p.name),user_id:p.uid||undefined,is_me:!!(SUP.uid()&&p.uid===SUP.uid()),xp:st&&st.xp!=null?num(st.xp):num(pu.xp),lessons:st&&st.lessons!=null?num(st.lessons):num(pu.lessons),medals:0,_nomedal:1,_fb:1,_st:"ok",
+  panda_lvl:lv>=1&&lv<=5?lv:null,panda_eq:{},cur_streak:num(pu.run),test_score:st&&st.test!=null?num(st.test):num(pu.test),r_xp:0,r_lessons:0,r_streak:0,r_test:0,r_medals:1}}
 SUP.rpc=async function(n,a){
  if(n==="get_home"&&SY.ready)return{state:null};
  if(n!=="get_leaderboard")return _rpc.call(SUP,n,a);
- let r,fb=0,err=null;
+ let r,fb=0,err=null,pfail=false;
  try{r=await _rpc.call(SUP,n,a)}
  catch(e){err=e;try{await players()}catch(_){throw e}
   if(!Object.keys(PM).length)throw e;
@@ -2299,16 +2464,33 @@ SUP.rpc=async function(n,a){
  SY.fb=fb;SY.fbErr=fb?String(err&&err.message||""):"";
  if(!Array.isArray(r))return r;
  r.forEach(x=>{try{norm(x)}catch(_){}});
- try{if(!fb)await players();SY.pErr="";
-  r.forEach(x=>{try{const p=PM[nk(x.display_name)],pu=p&&p.pub;if(!pu||typeof pu!=="object")return;
-   x._p=pu;x._t=p.t;
-   x.xp=Math.max(x.xp,num(pu.xp));x.lessons=Math.max(x.lessons,num(pu.lessons));
-   x.cur_streak=Math.max(x.cur_streak,num(pu.run));x.test_score=Math.max(x.test_score,num(pu.test));
-   x.panda_eq=Object.assign({},x.panda_eq,pu.eq&&typeof pu.eq==="object"?pu.eq:{},{col:pu.col,pet:pu.pet,room:pu.room,lvl:pu.lvl});
-   x._rl=pu.lvl;x.panda_lvl=x.is_me?S.lvl:Math.max(1,Math.min(5,Math.round(num(pu.lvl))||1))}catch(_){}});
+ try{if(!fb)await players();SY.pErr=""}
+ catch(e){pfail=true;SY.pErr=String(e&&e.message||e);if(e.kind===SYK.SCHEMA)SY.ready=0}
+ try{
+  const NC={};r.forEach(x=>{const k=nk(x.display_name);NC[k]=(NC[k]||0)+1});
+  const myu=SUP.uid();
+  r.forEach(x=>{try{
+   if(fb){x._st=x._st||"ok";return}
+   const me=!!x.is_me,u=me?myu:rowKey(x),k=nk(x.display_name);let p=null;
+   if(u&&PM[u])p=PM[u];
+   else if(!u){const c=PN[k]||[];if(c.length===1&&NC[k]===1)p=PM[c[0]];else if(c.length>1||NC[k]>1){x._st="ambiguous";return}}
+   const pu=p&&p.pub&&typeof p.pub==="object"?p.pub:null,st=p&&p.stats&&typeof p.stats==="object"?p.stats:null;
+   if(pu||st){
+    x._p=pu||{};x._t=p.t;x._uid=p.uid||u||undefined;
+    /* XP, bài học, điểm kiểm tra: ưu tiên số liệu đã xác minh từ bảng kết quả; chưa có thì dùng số liệu thiết bị gửi lên */
+    x.xp=Math.max(x.xp,st&&st.xp!=null?num(st.xp):num(pu&&pu.xp));
+    x.lessons=Math.max(x.lessons,st&&st.lessons!=null?num(st.lessons):num(pu&&pu.lessons));
+    x.cur_streak=Math.max(x.cur_streak,num(pu&&pu.run));
+    x.test_score=Math.max(x.test_score,st&&st.test!=null?num(st.test):num(pu&&pu.test));
+    if(pu){x.panda_eq=Object.assign({},x.panda_eq,pu.eq&&typeof pu.eq==="object"?pu.eq:{},{col:pu.col,pet:pu.pet,room:pu.room,lvl:pu.lvl});
+     x._rl=pu.lvl;const lv=Math.round(num(pu.lvl));if(me)x.panda_lvl=S.lvl;else if(lv>=1&&lv<=5)x.panda_lvl=lv}
+    x._st="ok"}
+   else x._st=(me||x.xp>0||x.lessons>0)?"ok":(pfail?"error":"nodata")
+  }catch(_){x._st="error"}});
   rk(r,"xp","r_xp");rk(r,"lessons","r_lessons");rk(r,"cur_streak","r_streak");rk(r,"test_score","r_test")}
- catch(e){SY.pErr=String(e&&e.message||e);if(missing(e.message))SY.ready=0}
+ catch(e){SY.pErr=String(e&&e.message||e)}
  return r};
+
 /* ---- khi ghé thăm: phòng, vườn và thời điểm cập nhật ---- */
 const ago=iso=>{const m=Math.max(0,Math.round((Date.now()-new Date(iso).getTime())/6e4));return m<1?"vừa xong":m<60?m+" phút trước":m<1440?Math.round(m/60)+" giờ trước":Math.round(m/1440)+" ngày trước"};
 const cleanEq=e=>{const q={};for(const k in(e||{})){const it=IM[e[k]];if(it&&it.slot==k)q[k]=it.id}return q};
@@ -2341,7 +2523,7 @@ cmVisit=function(i){_cv(i);
 </style>
 <script>
 /*PATCH-V19: gửi lại toàn bộ kết quả, chẩn đoán đồng bộ, báo bản web cũ, cảnh báo mất đăng nhập*/
-const PL_VER="2026-11-03.21";
+const PL_VER="2026-12-09.22";
 SUP.backfill=function(){if(!SUP.ses)return 0;const q=qld(),have=new Set(q.map(x=>x.k+":"+x.lv+":"+x.ls));let n=0;
  Object.keys(S.done||{}).forEach(k=>{const m=/^(q|m|d|t|dl):(\d+):(\d+)$/.exec(k);if(!m||have.has(k))return;have.add(k);q.push({k:m[1],lv:+m[2],ls:+m[3],p:Math.round((+S.best[k]||100)*100)/100});n++});
  rejLd().forEach(x=>{const k=x.k+":"+x.lv+":"+x.ls;if(have.has(k))return;have.add(k);q.push({k:x.k,lv:x.lv,ls:x.ls,p:x.p});n++});
@@ -2368,16 +2550,7 @@ const _hm19=home;home=function(){_hm19();try{const a=document.querySelector("#ap
  fetch(location.pathname+"?_="+Date.now(),{cache:"no-store"}).then(r=>r.text()).then(t=>{const m=/const PL_VER="([^"]+)"/.exec(t);if(m&&m[1]!=PL_VER&&!document.querySelector(".upd")){const d=document.createElement("div");d.className="upd";d.innerHTML='<span>Có bản web mới. Cập nhật để kết quả học được lưu đầy đủ.</span><button onclick="location.href=location.pathname+\'?v=\'+Date.now()+location.hash">Cập nhật</button>';document.body.appendChild(d)}}).catch(()=>{})})();
 </script>
 
-<script>
-/*PATCH-V20: cảnh báo lỗi tự động lưu ngay trên trang chủ*/
-(function(){
-const why=e=>({not_approved:"tài khoản chưa được giáo viên duyệt",too_big:"dữ liệu quá lớn",bad_data:"dữ liệu không hợp lệ",not_logged_in:"chưa đăng nhập",auth:"phiên đăng nhập đã hết"}[e]||e);
-const _h=home;
-home=function(){_h();try{const a=document.querySelector("#app"),y=SUP.sync;
- if(!a||a.querySelector(".sbw20")||!SUP.ses||!SUP.prof||!y||!y.err||y.err=="missing"||y.err=="net")return;
- a.insertAdjacentHTML("afterbegin",`<div class="sbw sbw20">Chưa lưu được dữ liệu học lên máy chủ (<b>${escx(why(y.err))}</b>). Vào <b>Cài đặt → Chẩn đoán đồng bộ</b> để gửi lại; web cũng tự thử lại sau ít phút.</div>`)}catch(e){}};
-})();
-</script>
+
 <script>
 /*PATCH-V21: ghi chú khi bảng gốc lỗi / không đọc được dữ liệu tự động lưu (giáo viên)*/
 (function(){const _c=commView;
@@ -2386,6 +2559,80 @@ commView=function(){_c();try{const y=SUP.sync;if(!y||!SUP.prof||!SUP.prof.is_tea
  if(y.fb)h=`<p id="fbn" class="qh err" style="color:#b3261e">Bảng xếp hạng gốc trên máy chủ đang lỗi${y.fbErr?` (${escx(y.fbErr)})`:""}; đang hiển thị từ dữ liệu tự động lưu (chưa có huy chương).</p>`;
  else if(y.pErr&&!/net|auth/.test(y.pErr))h=`<p id="fbn" class="qh err" style="color:#b3261e">Không đọc được dữ liệu tự động lưu của học viên (${escx(y.pErr)}), nên bảng có thể chưa mới nhất.</p>`;
  if(h)m.insertAdjacentHTML("afterend",h)}catch(e){}}})();
+</script>
+<style>
+/*PATCH-V22*/
+.stc{display:inline-block;padding:2px 10px;border-radius:999px;font-weight:700;font-size:12px;background:#eee;color:#444}
+.stc.ok{background:#dff3df;color:#1d6b2a}.stc.wait{background:#fff1c9;color:#8a5a00}.stc.bad{background:#fde0dd;color:#a3231a}
+.dgt{font-size:11.5px;border-collapse:collapse;min-width:640px}.dgt td,.dgt th{border:1px solid var(--line,#e5d5b8);padding:3px 6px;text-align:left;vertical-align:top}
+.dgx .bad{color:#b3261e}.dgx p{margin:4px 0}
+</style>
+<script>
+/*PATCH-V22: chẩn đoán đồng bộ rõ ràng, sao lưu/khôi phục, chống ghi nhầm tài khoản, danh sách lỗi cho giáo viên*/
+(function(){
+const SY=SUP.sync;
+const ISS={rows:null,err:""};
+SUP.backfill=function(force){
+ if(!SUP.ses)return 0;const uid=SUP.uid();if(!uid||!ownerOK(uid))return 0;if(SUP.rrMissing&&!force)return 0;
+ const q=q2ld(),have=new Set(q.filter(x=>!x.done&&x.uid===uid).map(x=>x.id)),sent=sentLd()[uid]||{};let n=0;
+ const keys=new Set();Object.keys(S.best||{}).forEach(k=>keys.add(k));Object.keys(S.done||{}).forEach(k=>{if(/^(q|m|d|t|dl):\d+:\d+$/.test(k))keys.add(k)});
+ keys.forEach(k=>{const m=/^(q|m|d|t|dl):(\d+):(\d+)$/.exec(k);if(!m||have.has(k))return;
+  const p=Math.max(0,Math.round((+S.best[k]||0)*100)/100),sv=sent[k];if(sv&&sv.r===1&&sv.p>=p)return;
+  q.push({id:k,k:m[1],lv:+m[2],ls:+m[3],p,uid,t:Date.now(),tries:0,nr:0,nl:0,r:0,l:3,e:"",ek:""});have.add(k);n++});
+ if(n){q2sv(q);SUP.log({rpc:"backfill",kind:"PENDING",msg:"đưa "+n+" kết quả cũ vào hàng đợi (an toàn, không cộng XP trùng)"})}
+ return n};
+function diagData(){const uid=SUP.uid(),st=SUP.state(),q=q2ld().filter(x=>!x.done&&x.uid===uid);
+ const per={};Object.keys(S.done||{}).forEach(k=>{const m=/^ls:(\d+):(\d+)$/.exec(k);if(m){const n="Khóa "+m[1];per[n]=(per[n]||0)+1}});
+ const by={};q.forEach(x=>{if(x.ek){const k=x.ek+" | "+(x.e||"");(by[k]=by[k]||{n:0,lv:new Set()}).n++;by[k].lv.add(x.lv)}});
+ return{ver:PL_VER,time:new Date().toISOString(),uid,name:SUP.prof&&SUP.prof.display_name,login:!!SUP.ses,approved:!!(SUP.prof&&(SUP.prof.approved||SUP.prof.is_teacher)),
+  state:st.k,pending:st.pend,sentTotal:st.sent,failed:st.failed,deviceOwnerMatches:S.owner===uid,newTablesMissing:!!SUP.rrMissing,
+  snapshot:{ok:!!SY.ok,kind:SY.kind||"",tries:SY.tries||0,last:SY.lastErr||null,restored:!!SY.restored},
+  errors:Object.keys(by).map(k=>({err:k,n:by[k].n,levels:[...by[k].lv].join(",")})),
+  recent:SUP.logs().slice(-12),local:{xp:S.xp,lessonsByCourse:per,doneKeys:Object.keys(S.done||{}).filter(k=>/^(q|m|d|t|dl):/.test(k)).length}}}
+diagHtml=function(){const d=diagData(),l=SLBL[d.state]||[d.state,"bad"];
+ return`<details class="cd" id="dgx"><summary class="hz">Chẩn đoán đồng bộ</summary><div class="dgx">
+<p>Trạng thái: <span class="stc ${l[1]}">${l[0]}</span> · Phiên bản web: <b>${d.ver}</b></p>
+<p>Đăng nhập: <b>${d.login?"có":"<span class='bad'>không</span>"}</b> · Đã duyệt: <b>${d.approved?"có":"<span class='bad'>chưa</span>"}</b> · Chờ gửi: <b>${d.pending}</b> · Đã gửi: <b>${d.sentTotal}</b> · Lỗi: <b class="${d.failed?"bad":""}">${d.failed}</b></p>
+${d.errors.map(w=>`<p class="bad">${escx(w.err)} ×${w.n} (khóa ${escx(w.levels)})</p>`).join("")}
+${d.snapshot.last?`<p class="bad">Lưu hồ sơ: ${escx(d.snapshot.last.kind)} · ${escx(d.snapshot.last.rpc)} · HTTP ${d.snapshot.last.status||"–"} ${escx(d.snapshot.last.code)} · ${escx(d.snapshot.last.msg)}</p>`:""}
+<p>Trên máy này: ${Object.keys(d.local.lessonsByCourse).map(k=>`${k}: ${d.local.lessonsByCourse[k]} bài`).join(" · ")||"chưa có bài hoàn thành"}</p>
+<div class="rw"><button class="pri" onclick="dgxResend()">Gửi lại toàn bộ (an toàn)</button><button class="sw" onclick="dgxCopy()">Sao chép báo cáo</button><button class="sw" onclick="dgxExport()">Tải bản sao lưu</button><button class="sw" onclick="document.getElementById('dgxf').click()">Khôi phục từ file</button><input id="dgxf" type="file" accept="application/json,.json" style="display:none" onchange="dgxImport(this.files[0])"></div></div></details>`};
+dgxResend=function(){if(!SUP.ses){toast("Hãy đăng nhập tài khoản lớp trước.",1);return}
+ const n=SUP.backfill(true);SY.hold=0;try{SY.force()}catch(e){}SUP.flush(true);toast(n?"Đang gửi lại "+n+" kết quả (máy chủ sẽ không cộng XP trùng)…":"Đang kiểm tra và gửi những gì còn chờ…");
+ setTimeout(()=>{const e=$("#dgx");if(e)e.outerHTML=diagHtml()},4000)};
+dgxCopy=function(){const t=JSON.stringify(diagData(),null,1);try{navigator.clipboard.writeText(t).then(()=>toast("Đã sao chép báo cáo, hãy gửi cho giáo viên."),()=>prompt("Sao chép báo cáo:",t))}catch(e){prompt("Sao chép báo cáo:",t)}};
+window.dgxExport=function(){const uid=SUP.uid(),sub={};["done","best","xp","lvl","levels","leaf","inv","place","eq","pet","st","stars"].forEach(k=>{if(S[k]!==undefined)sub[k]=S[k]});
+ const data={app:"PingLaoshi",v:2,exported:new Date().toISOString(),ver:PL_VER,uid,name:SUP.prof&&SUP.prof.display_name,progress:sub,queue:q2ld().filter(x=>!x.done).map(x=>({id:x.id,k:x.k,lv:x.lv,ls:x.ls,p:x.p})),log:SUP.logs().slice(-40)};
+ const b=new Blob([JSON.stringify(data)],{type:"application/json"}),a=document.createElement("a");a.href=URL.createObjectURL(b);a.download="pinglaoshi-backup-"+new Date().toISOString().slice(0,10)+".json";document.body.appendChild(a);a.click();setTimeout(()=>{URL.revokeObjectURL(a.href);a.remove()},500)};
+window.dgxImport=function(f){if(!f)return;const r=new FileReader();r.onload=()=>{try{const d=JSON.parse(r.result);if(d.app!=="PingLaoshi"||!d.progress)throw 0;
+  const uid=SUP.uid();if(d.uid&&uid&&d.uid!==uid&&!confirm("Bản sao lưu này thuộc tài khoản khác. Vẫn khôi phục vào tài khoản đang đăng nhập?"))return;
+  const n=SY.mergeRemote({progress:d.progress,pub:{eq:d.progress.eq,pet:d.progress.pet}});SUP.backfill(true);SUP.flush(true);toast(n?"Đã khôi phục "+n+" mục từ bản sao lưu.":"Bản sao lưu không có gì mới.")}catch(e){toast("File sao lưu không hợp lệ.",1)}};r.readAsText(f)};
+window.dgxTakeover=function(){const uid=SUP.uid();if(!uid)return;
+ if(!confirm("Thiết bị này đang lưu tiến độ của một tài khoản khác. Web sẽ SAO LƯU toàn bộ tiến độ đang có trên thiết bị, rồi tải tiến độ của tài khoản đang đăng nhập từ máy chủ. Tiếp tục?"))return;
+ try{localStorage.setItem("pl_backup_"+Date.now(),localStorage.getItem(LK))}catch(e){toast("Không sao lưu được (bộ nhớ đầy) nên đã dừng, chưa thay đổi gì.",1);return}
+ S=fresh();S.owner=uid;save();SY.restored=0;SY.sig="";SY.psig="";SY.hold=0;toast("Đã sao lưu và chuyển thiết bị sang tài khoản này.");try{SY.force()}catch(e){}try{SUP.flush(true)}catch(e){}try{render()}catch(e){}};
+/* danh sách lỗi đồng bộ do máy học viên báo lên (chỉ giáo viên) */
+async function issuesLoad(){try{ISS.rows=await SUP.rpc("get_sync_issues",{p_limit:40});ISS.err=""}catch(e){ISS.err=e.kind||"err";if(e.kind===SYK.SCHEMA)SUP.issMissing=1}}
+const _cl22=commLoad;commLoad=async function(q){const p=(SUP.prof&&SUP.prof.is_teacher&&!SUP.issMissing)?issuesLoad():null;await _cl22(q);if(p)await p};
+const _cb22=cmBoard;
+cmBoard=function(){let h=_cb22();
+ try{const lb=CMX.lb||[];let add="";
+  if(lb.some(r=>r._st&&r._st!=="ok"))add+=`<p class="qh">Dấu “—” nghĩa là <b>chưa có dữ liệu đồng bộ</b> của bạn đó (khác với 0 điểm): bạn ấy chưa đăng nhập/mở bản web mới, hoặc đang gặp lỗi đồng bộ.</p>`;
+  if(SUP.prof&&SUP.prof.is_teacher){
+   if(ISS.rows&&ISS.rows.length)add+=`<details class="cd"><summary class="hz">Lỗi đồng bộ do máy học viên báo lên (${ISS.rows.length})</summary><div style="overflow-x:auto"><table class="dgt"><tr><th>Thời gian</th><th>Học viên</th><th>UUID</th><th>Dữ liệu</th><th>RPC</th><th>HTTP</th><th>Mã lỗi</th><th>Loại</th><th>Nội dung</th><th>Thử</th><th>Chờ/Đã gửi/Lỗi</th><th>Trạng thái</th></tr>${ISS.rows.map(x=>`<tr><td>${escx(new Date(x.created_at).toLocaleString("vi-VN"))}</td><td>${escx(x.name||"")}</td><td>${escx(String(x.user_id||"").slice(0,8))}</td><td>${escx(x.data_kind||"")}</td><td>${escx(x.rpc||"")}</td><td>${escx(x.http_status==null?"":x.http_status)}</td><td>${escx(x.code||"")}</td><td>${escx(x.kind||"")}</td><td>${escx(x.message||"")}</td><td>${escx(x.tries==null?"":x.tries)}</td><td>${escx([x.pending,x.sent,x.failed].map(v=>v==null?"–":v).join("/"))}</td><td>${escx(x.state||"")}</td></tr>`).join("")}</table></div></details>`;
+   else if(ISS.err==="SCHEMA_ERROR")add+=`<p class="qh" style="color:#b3261e">Chưa có bảng nhật ký lỗi đồng bộ: hãy chạy file pinglaoshi_sync_v3.sql.</p>`}
+  if(add)h=h.replace('<p class="qh cen">Tự làm mới',add+'<p class="qh cen">Tự làm mới')}catch(e){}
+ return h};
+/* cảnh báo trên trang chủ theo trạng thái thật */
+const _h22=home;
+home=function(){_h22();try{const a=document.querySelector("#app");if(!a||a.querySelector(".sbw22")||!SUP.ses||!SUP.prof)return;const st=SUP.state();
+ if(st.k==="OWNER_MISMATCH"){a.insertAdjacentHTML("afterbegin",`<div class="sbw sbw22">Thiết bị này đang chứa tiến độ của <b>tài khoản khác</b>, nên web đã tạm dừng đồng bộ để không ghi nhầm. <button class="sw" onclick="dgxTakeover()">Chuyển sang tài khoản đang đăng nhập (có sao lưu)</button></div>`);return}
+ if(["AUTH_ERROR","PERMISSION_ERROR","VALIDATION_ERROR","RPC_ERROR","SCHEMA_ERROR"].includes(st.k)&&(st.failed>0||(SY.tries||0)>=2)&&!(st.k==="SCHEMA_ERROR"&&!(SUP.prof&&SUP.prof.is_teacher))){
+  const l=SLBL[st.k];a.insertAdjacentHTML("afterbegin",`<div class="sbw sbw22">Đồng bộ: <b>${l[0]}</b>. Kết quả vẫn được giữ trên thiết bị, không bị mất. Vào <b>Cài đặt → Chẩn đoán đồng bộ</b> để xem chi tiết hoặc gửi lại.</div>`)}}catch(e){}};
+addEventListener("online",()=>{try{SY.hold=0;SUP.flush(true);SY.force&&SY.force()}catch(e){}});
+const _sp22=SUP.setP;SUP.setP=function(){const r=_sp22.apply(this,arguments);setTimeout(()=>{try{SUP.backfill();SUP.flush()}catch(e){}},1500);return r};
+setTimeout(()=>{try{if(SUP.ok()){SUP.backfill();SUP.flush()}}catch(e){}},3000);
+})();
 </script>
 </body>
 </html>
